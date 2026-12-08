@@ -1110,6 +1110,10 @@ def register_tweet_commands(bot):
     async def smokeyhelp(ctx):
         msg = (
             "**Smokey Bias Bot Commands**\n\n"
+            "**For everyone**\n"
+            "`!ask <question>` or `/ask` - ask the SmokeyNQ AI coach (same as smokeynq.com/ask)\n"
+            "`!newchat` - clear your follow-up history with the coach\n\n"
+            "_Everything below is admin-only._\n\n"
             "**Bot triggers (test scheduled posts)**\n"
             "`!testbias` - fire morning bias now\n"
             "`!testnyo` - fire NYO update now\n"
