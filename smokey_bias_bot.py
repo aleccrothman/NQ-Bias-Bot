@@ -8,6 +8,12 @@ Schedule (New York time, daylight saving handled automatically):
 
 import os
 from tweet_prompts import register_tweet_commands
+# Ask SmokeyNQ (!ask / /ask). Safe import: if the file is missing, the bot still runs.
+try:
+    from ask_command import register_ask_command
+except Exception as _ask_e:
+    print("[ASK] ask_command not available (" + str(_ask_e) + ") - !ask disabled")
+    register_ask_command = None
 import json
 import time
 import requests
@@ -3425,6 +3431,11 @@ def start_command_listener():
         # NOTE: !smokeyhelp is defined in tweet_prompts.py to avoid duplicates
 
         register_tweet_commands(bot)
+        if register_ask_command:
+            try:
+                register_ask_command(bot)
+            except Exception as _e:
+                print("[ASK] register failed: " + str(_e))
         try:
             bot.run(DISCORD_BOT_TOKEN, log_handler=None)
         except Exception as e:
