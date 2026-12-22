@@ -631,7 +631,19 @@ def get_forex_factory_news(days=3):
 
     except Exception as e:
         print("Forex Factory XML fetch failed: " + str(e))
-        return {}
+        return None  # None = could not load. {} = loaded, and there is no news.
+
+
+def build_discord_news_unavailable():
+    """Posted when the calendar can't load, so a feed problem never looks like a quiet day."""
+    return {
+        "title": "\U0001f4f0  Macro Calendar  |  " + datetime.now(ET).strftime("%a %b %d"),
+        "description": "\u26a0\ufe0f **Calendar could not be loaded.** There may still be news today. "
+                       "Check [Forex Factory](https://www.forexfactory.com/calendar) before you trade.",
+        "color": 0xf59e0b,
+        "footer": {"text": "Smokey Bias Bot  \u2022  Not financial advice."},
+        "timestamp": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
 
 
 def build_news_message(all_events):
@@ -730,6 +742,16 @@ def run_news_job():
     print("\n[" + datetime.now(ET).strftime("%Y-%m-%d %H:%M ET") + "] Running macro news job...")
     try:
         all_events = get_forex_factory_news(days=3)
+        for _ in range(3):
+            if all_events is not None:
+                break
+            time.sleep(20)
+            all_events = get_forex_factory_news(days=3)
+        if all_events is None:
+            send_telegram_text("Macro Calendar could not be loaded. There may still be news today. Check Forex Factory.")
+            send_discord_embed(build_discord_news_unavailable(), webhook=DISCORD_WEBHOOK_NEWS, avatar_url=AVATAR_NEWS)
+            send_error_alert("Macro calendar could not be loaded", "Forex Factory failed 4 times. A warning was posted instead.")
+            return
         # Telegram (HTML)
         tg_msg = build_news_message(all_events)
         send_telegram_text(tg_msg)
