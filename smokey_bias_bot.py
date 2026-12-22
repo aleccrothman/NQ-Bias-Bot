@@ -262,8 +262,66 @@ def load_jobs_ran():
     except Exception:
         return {}
 
+# In-memory copy of jobs done today, so a disk problem can never cause repeat posts
+_RAN_TODAY = set()
+_LAST_TRY  = {}
+_FAILED    = {}
+
+# Jobs that retry when they fail or were missed: job -> (due, stop retrying), ET minutes.
+# The morning call stops before the 9:30 open so a bias is never posted in hindsight.
+RETRY_WINDOWS = {
+    "morning": (8 * 60,  9 * 60 + 25),
+    "nyo":     (9 * 60,  9 * 60 + 45),
+    "eod":     (17 * 60, 18 * 60),
+}
+RETRY_EVERY_SEC = 300
+
+
+def _day_key(job_name):
+    return job_name + "_" + datetime.now(ET).strftime("%Y-%m-%d")
+
+
+def job_failed(job_name, reason):
+    """A job could not finish. Alerts Discord on the first failure of the day only."""
+    key = _day_key(job_name)
+    print("  -> " + job_name + " failed: " + str(reason))
+    if key in _FAILED:
+        return
+    _FAILED[key] = "failing"
+    note = "Nothing was posted."
+    window = RETRY_WINDOWS.get(job_name)
+    now = datetime.now(ET)
+    if window and window[0] <= now.hour * 60 + now.minute < window[1]:
+        note += " Retrying every 5 minutes until " + str((window[1] // 60 - 1) % 12 + 1) + ":" + str(window[1] % 60).zfill(2) + (" AM" if window[1] < 720 else " PM") + " ET."
+    send_error_alert(job_name.upper() + " job failed", str(reason) + "\n" + note)
+
+
+def has_bias_for_today():
+    """True only if the stored bias was called today (never yesterday's)."""
+    return bool(today_state.get("bias")) and today_state.get("date") == datetime.now(ET).strftime("%Y-%m-%d")
+
+
+def retry_unfinished_jobs(now_et, runners):
+    """Re-run any due job that has not finished today. Called by the scheduler loop."""
+    mins = now_et.hour * 60 + now_et.minute
+    for job_name, (due, stop) in RETRY_WINDOWS.items():
+        key = _day_key(job_name)
+        if mins <= due or job_already_ran(job_name):
+            continue
+        if mins >= stop:
+            if _FAILED.get(key) == "failing":
+                _FAILED[key] = "gave up"
+                send_error_alert(job_name.upper() + " job gave up", "Still failing at the cutoff. No post went out today.")
+            continue
+        if time.time() - _LAST_TRY.get(key, 0) < RETRY_EVERY_SEC:
+            continue
+        print("[SCHEDULER] Retrying: " + job_name)
+        runners[job_name]()
+
+
 def mark_job_ran(job_name):
     """Record that a job has run today - persisted in winrate file."""
+    _RAN_TODAY.add(_day_key(job_name))
     try:
         today = datetime.now(ET).strftime("%Y-%m-%d")
         ran = load_jobs_ran()
@@ -277,6 +335,8 @@ def mark_job_ran(job_name):
 
 def job_already_ran(job_name):
     """Return True if this job already ran today."""
+    if _day_key(job_name) in _RAN_TODAY:
+        return True
     ran = load_jobs_ran()
     return job_name in ran
 
@@ -356,6 +416,31 @@ def record_result(bias_direction, delivered):
     return data
 
 
+def score_bias(bias_direction, price_diff):
+    """EOD scoring. price_diff = close minus Midnight Open.
+    win    = 100+ pts in the bias direction
+    failed = more than 75 pts against the bias
+    choppy = everything else, including 76-99 pts in the bias direction
+    """
+    if bias_direction not in ("bullish", "bearish"):
+        return "choppy"
+    move = price_diff if bias_direction == "bullish" else -price_diff
+    if move >= 100:
+        return "win"
+    if move < -75:
+        return "failed"
+    return "choppy"
+
+
+def chop_reason_text(bias_direction, price_diff):
+    """Why a day was scored choppy, in words that match the real move."""
+    if abs(price_diff) <= 75:
+        return "Price stayed within 75pts of MO - no clear delivery"
+    if bias_direction not in ("bullish", "bearish"):
+        return "Neutral bias - no direction to score"
+    return "Closed " + str(int(abs(price_diff))) + "pts in bias direction - short of the 100pt target"
+
+
 def record_result_v2(bias_direction, result_type):
     """Enhanced scoring: win/failed/choppy/neutral."""
     data = load_winrate()
@@ -399,7 +484,7 @@ def build_eod_message_v2(bias_direction, result_type, current_price, midnight_op
 
     # Choppy day analysis
     if result_type == "choppy":
-        chop_reason = "Price stayed within 75pts of MO - no clear delivery"
+        chop_reason = chop_reason_text(bias_direction, price_diff)
     elif result_type == "win":
         chop_reason = ""
     else:
@@ -1074,7 +1159,7 @@ def build_morning_caption(current_price, midnight_open, asia_high, asia_low,
     }
     dow_note = dow_notes.get(dow, "")
     bias_icon = "🟢" if "BULLISH" in bias["overall"] else "🔴" if "BEARISH" in bias["overall"] else "⚪"
-    vote_icons = {"+1": "🟢", "-1": "🔴", " 0": "⚪"}
+    vote_icons = {"+2": "🟢", "+1": "🟢", "-1": "🔴", "-2": "🔴", "0": "⚪"}
 
     msg  = "--------------------\n"
     msg += "📊 <b>NQ1! Daily Bias | " + date_str + "</b>\n"
@@ -1434,17 +1519,22 @@ def send_discord_embed(embed, image_path=None, webhook=None, avatar_url=None):
             compressed = compress_screenshot(Path(image_path))
             embed["image"] = {"url": "attachment://chart.jpg"}
             with open(compressed, "rb") as img:
-                requests.post(
+                resp = requests.post(
                     url,
                     data={"payload_json": json.dumps(payload)},
                     files={"file": ("chart.jpg", img, "image/jpeg")},
                     timeout=30,
                 )
         else:
-            _post_with_retry(url, json=payload, timeout=10, label="Discord embed")
+            resp = _post_with_retry(url, json=payload, timeout=10, label="Discord embed")
+        if resp is None or not resp.ok:
+            code = "no response" if resp is None else "HTTP " + str(resp.status_code)
+            send_error_alert("Discord post did not go through", str(embed.get("title", "")) + " (" + code + ")")
+            return
         print("[" + datetime.now(ET).strftime("%H:%M:%S ET") + "] Discord embed sent.")
     except Exception as e:
-        print("  -> Discord embed send error: " + str(e))
+        print("  -> Discord embed send error: " + type(e).__name__)
+        send_error_alert("Discord post did not go through", str(embed.get("title", "")) + " (" + type(e).__name__ + ")")
 
 
 def _post_with_retry(url, *, json=None, data=None, files=None, timeout=10, max_attempts=3, label="Discord"):
@@ -1594,7 +1684,7 @@ def build_discord_morning(current_price, midnight_open, asia_high, asia_low,
         color     = 0x95a5a6
         bias_icon = "⚪"
 
-    vote_icons = {"+1": "🟢", "-1": "🔴", "0": "⚪"}
+    vote_icons = {"+2": "🟢", "+1": "🟢", "-1": "🔴", "-2": "🔴", "0": "⚪"}
 
     description  = bias_icon + " **" + bias["overall"] + "**"
     description += "   Score: **" + score_str + "**   Grade: **" + grade + "**"
@@ -1863,7 +1953,7 @@ def build_eod_tweet(bias_direction, result_type, current_price, midnight_open, p
         move_line   = "NQ moved against bias by " + str(round(abs(price_diff))) + "pts"
     else:
         result_icon = "\u26aa CHOPPY"
-        move_line   = "NQ stayed within 75pts of MO \u2014 no clear delivery"
+        move_line   = chop_reason_text(bias_direction, price_diff)
 
     streak_visual = " \u00b7 ".join(list(streak)) if streak else "Building..."
 
@@ -1894,7 +1984,7 @@ def run_morning_bias():
     if job_already_ran("morning"):
         print("  -> Morning bias already ran today, skipping")
         return
-    mark_job_ran("morning")
+    _LAST_TRY[_day_key("morning")] = time.time()
     print("\n[" + datetime.now(ET).strftime("%Y-%m-%d %H:%M ET") + "] Running morning bias job...")
     windows = get_session_windows()
     try:
@@ -1915,7 +2005,6 @@ def run_morning_bias():
             london_high, london_low, london_close = get_session_hl(windows["london_start_utc"], windows["london_end_utc"])
         pdh, pdl = get_previous_day_hl()
         current_price = get_current_price() or midnight_open
-        screenshot = take_chart_screenshot()
 
         missing = []
         if not midnight_open: missing.append("midnight_open")
@@ -1930,12 +2019,10 @@ def run_morning_bias():
 
         critical_missing = not midnight_open or not current_price or (not asia_high and not london_high)
         if critical_missing:
-            caption = "NQ Bias Bot: Missing session data - " + str(missing)
-            if screenshot and screenshot.exists():
-                send_telegram_photo(screenshot, caption)
-            else:
-                send_telegram_text(caption)
+            job_failed("morning", "Missing price data: " + ", ".join(missing))
             return
+
+        screenshot = take_chart_screenshot()
 
         if not asia_high and london_high:
             asia_high = london_high
@@ -2038,6 +2125,10 @@ def run_morning_bias():
         if grade == "A" and ifvgs:
             grade = "A+"
 
+        discord_msg = build_discord_morning(current_price, midnight_open, asia_high, asia_low,
+                                            london_high, london_low, pdh, pdl, bias, ifvgs)
+        mark_job_ran("morning")  # everything is built; from here on a retry would double-post
+
         # Website landing-page card
         push_to_site({
             "kind": "morning",
@@ -2058,8 +2149,6 @@ def run_morning_bias():
             caption += "\nChart screenshot unavailable."
             send_telegram_text(caption)
 
-        discord_msg = build_discord_morning(current_price, midnight_open, asia_high, asia_low,
-                                            london_high, london_low, pdh, pdl, bias, ifvgs)
         if screenshot and screenshot.exists():
             send_discord_embed(discord_msg, screenshot, webhook=DISCORD_WEBHOOK_BIAS, avatar_url=AVATAR_BIAS)
         else:
@@ -2072,7 +2161,10 @@ def run_morning_bias():
 
     except Exception as e:
         try:
-            send_error_alert("Morning Bias Error", e)
+            if job_already_ran("morning"):
+                send_error_alert("Morning Bias Error", e)
+            else:
+                job_failed("morning", e)
         except Exception:
             pass
 
@@ -2081,13 +2173,16 @@ def run_nyo_update():
     if job_already_ran("nyo"):
         print("  -> NYO already ran today, skipping")
         return
-    mark_job_ran("nyo")
+    _LAST_TRY[_day_key("nyo")] = time.time()
     load_today_state()  # reload in case of redeploy
     print("\n[" + datetime.now(ET).strftime("%Y-%m-%d %H:%M ET") + "] Running NYO update...")
     try:
+        if not has_bias_for_today() or not today_state["midnight_open"]:
+            job_failed("nyo", "No morning bias was called today, so there is nothing to update.")
+            return
         current_price = get_current_price()
-        if not current_price or not today_state["midnight_open"]:
-            send_telegram_text("NYO Update: No data available.")
+        if not current_price:
+            job_failed("nyo", "Could not get the current NQ price.")
             return
         bias = {
             "overall": "BULLISH" if today_state["bias"] == "bullish" else "BEARISH" if today_state["bias"] == "bearish" else "NEUTRAL",
@@ -2167,6 +2262,7 @@ def run_nyo_update():
             today_state["pdh"],         today_state["pdl"],
             nyo_ifvgs,
         )
+        mark_job_ran("nyo")
         # Append vision note to Discord too
         if nyo_vision_note and isinstance(discord_nyo, dict) and discord_nyo.get("description"):
             discord_nyo["description"] += "\n\n" + nyo_vision_note
@@ -2180,7 +2276,10 @@ def run_nyo_update():
         send_tweet(nyo_tweet)
     except Exception as e:
         try:
-            send_error_alert("NYO Update Error", e)
+            if job_already_ran("nyo"):
+                send_error_alert("NYO Update Error", e)
+            else:
+                job_failed("nyo", e)
         except Exception:
             pass
 
@@ -2213,7 +2312,7 @@ def build_discord_eod(bias_direction, result_type, current_price, midnight_open,
     diff_str     = str(round(abs(price_diff))) + "pts " + direction_arrow + " from MO"
 
     if result_type == "choppy":
-        reason = "Price stayed within 75pts of MO \u2014 no clear delivery"
+        reason = chop_reason_text(bias_direction, price_diff)
     elif result_type == "failed":
         reason = "Price moved against bias direction"
     else:
@@ -2251,29 +2350,25 @@ def run_eod_score():
     if job_already_ran("eod"):
         print("  -> EOD already ran today, skipping")
         return
-    mark_job_ran("eod")
+    _LAST_TRY[_day_key("eod")] = time.time()
     load_today_state()  # reload in case of redeploy
     print("\n[" + datetime.now(ET).strftime("%Y-%m-%d %H:%M ET") + "] Running EOD score...")
     try:
         current_price = get_current_price()
         mo = today_state["midnight_open"]
         direction = today_state["bias"]
-        if not current_price or not mo or not direction:
-            send_telegram_text("EOD Score: No bias data for today.")
+        if not has_bias_for_today() or not mo:
+            mark_job_ran("eod")  # retrying cannot help
+            send_error_alert("EOD score skipped", "No morning bias was called today, so there is nothing to score.")
+            return
+        if not current_price:
+            job_failed("eod", "Could not get the closing NQ price.")
             return
 
         price_diff = current_price - mo
-        abs_diff   = abs(price_diff)
+        result_type = score_bias(direction, price_diff)
 
-        if abs_diff <= 75:
-            result_type = "choppy"
-        elif direction == "bullish":
-            result_type = "win" if price_diff >= 100 else "failed"
-        elif direction == "bearish":
-            result_type = "win" if price_diff <= -100 else "failed"
-        else:
-            result_type = "choppy"
-
+        mark_job_ran("eod")  # before recording, so a retry can never score the day twice
         winrate_data = record_result_v2(direction, result_type)
 
         # Website landing-page card
@@ -2299,7 +2394,10 @@ def run_eod_score():
         send_tweet(eod_tweet)
     except Exception as e:
         try:
-            send_error_alert("EOD Score Error", e)
+            if job_already_ran("eod"):
+                send_error_alert("EOD Score Error", e)
+            else:
+                job_failed("eod", e)
         except Exception:
             pass
 
@@ -2327,8 +2425,8 @@ def send_welcome_message(chat_id):
     msg += "D  = Mixed/Neutral\n\n"
     msg += "<b>EOD Scoring:</b>\n"
     msg += "W = Price moved 100+ pts in bias direction\n"
-    msg += "C = Choppy - price closed within 75pts of MO\n"
-    msg += "L = Price moved 100+ pts against bias\n"
+    msg += "C = Choppy - no clear move, or under 100 pts in bias direction\n"
+    msg += "L = Price closed more than 75 pts against bias\n"
     msg += "--------------------\n"
     msg += "<i>Not financial advice. Always trade your own plan.</i>"
 
@@ -3476,6 +3574,7 @@ def _clear_job_flag(job_key):
     """Remove a single job from today's jobs_ran so it can re-run on demand.
     Jobs are tracked inside the winrate file under data['jobs_ran']['ran'].
     """
+    _RAN_TODAY.discard(_day_key(job_key))
     try:
         data = load_winrate()
         today = datetime.now(ET).strftime("%Y-%m-%d")
@@ -3509,7 +3608,7 @@ def main():
     # run_eod_score()
     # ─────────────────────────────────────────────────────────────────────────
 
-    # Catchup disabled - scheduler loop fires missed jobs automatically
+    # Catchup disabled - retry_unfinished_jobs() in the loop below covers missed jobs
     # run_catchup()
 
     # Start Discord command listener (daemon thread, no-op if no token)
@@ -3564,6 +3663,15 @@ def main():
                     except Exception as e:
                         print("[SCHEDULER] Error in " + job_key + ": " + str(e))
                         send_error_alert("Scheduler / " + job_key, e)
+
+        # Retry due jobs that failed, or that a redeploy caused us to miss
+        if is_weekday:
+            try:
+                retry_unfinished_jobs(datetime.now(ET), {
+                    "morning": run_morning_bias, "nyo": run_nyo_update, "eod": run_eod_score,
+                })
+            except Exception as e:
+                print("[SCHEDULER] Retry error: " + str(e))
 
         time.sleep(30)
 
