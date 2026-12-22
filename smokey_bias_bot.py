@@ -1489,8 +1489,27 @@ def _post_with_retry(url, *, json=None, data=None, files=None, timeout=10, max_a
 SITE_BIAS_URL    = os.getenv("SITE_BIAS_URL", "https://smokeynq.com/api/bias")
 BIAS_PUSH_SECRET = os.getenv("BIAS_PUSH_SECRET", "")
 
+# SmokeyNQ island dashboard, e.g. https://your-logger.up.railway.app/bias
+# Uses the same BIAS_PUSH_SECRET. If unset, the island push is skipped.
+ISLAND_BIAS_URL  = os.getenv("ISLAND_BIAS_URL", "")
+
+
+def push_to_island(payload):
+    """Send a bias update to the island. Never raises, never affects posts."""
+    if not ISLAND_BIAS_URL or not BIAS_PUSH_SECRET:
+        return
+    try:
+        body = dict(payload)
+        body["date"] = datetime.now(ET).strftime("%Y-%m-%d")
+        resp = requests.post(ISLAND_BIAS_URL, json=body,
+                             headers={"X-Bias-Secret": BIAS_PUSH_SECRET}, timeout=8)
+        print("  -> Island push (" + str(body.get("kind")) + "): " + str(resp.status_code))
+    except Exception as e:
+        print("  -> Island push failed: " + str(e))
+
 
 def push_to_site(payload):
+    push_to_island(payload)
     if not BIAS_PUSH_SECRET:
         print("  -> Site push skipped (BIAS_PUSH_SECRET not set)")
         return
@@ -2076,6 +2095,14 @@ def run_nyo_update():
             "score": today_state["score"],
         }
         nyo_ifvgs = detect_ifvgs(current_price)
+
+        # Island dashboard only (smokeynq.com card is not touched by the NYO update)
+        push_to_island({
+            "kind": "nyo",
+            "direction": today_state["bias"],
+            "price": current_price,
+            "midnight_open": today_state["midnight_open"],
+        })
         msg = build_nyo_message_with_ifvgs(
             current_price, bias,
             today_state["midnight_open"],
